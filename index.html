@@ -4165,6 +4165,210 @@ function bigLegendLabels(chart) {
     renderHistory(D);
   };
 
+
+  // ════════════════════════════════════════════════════════════════
+  // Inventory Close-Out tab — which products still have stock, whether
+  // each one's sell-through is speeding up or slowing down, and how long
+  // the remaining units will take to clear at the current pace.
+  //   • On hand: latest daily snapshot in the Products Cache (dearcloud
+  //     tab) — qty_on_hand = fulfillable + reserved + seller-fulfilled.
+  //     Only the 12 columns needed are pulled (gviz query) instead of the
+  //     full ~60MB tab with listing copy.
+  //   • Pace: units sold (Amazon + Walmart, cancelled/Vine excluded,
+  //     pending included) in the last 30 days vs the 30 days before.
+  //   • Est. sell-through = on hand ÷ (last-30-day units ÷ 30).
+  //   • Products are matched by ASIN (SKUs were renamed Dec20xx → DEC00xx
+  //     mid-period, ASINs weren't).
+  // ════════════════════════════════════════════════════════════════
+  const INV_URL = 'https://docs.google.com/spreadsheets/d/1cdqKzqaUFr8MFDWkskpGJ5NQSv9QjVv64ab8P_PPr6s/gviz/tq?tqx=out:csv&headers=1&gid=1270965027&tq=' +
+    encodeURIComponent('select A,B,C,D,E,G,H,I,J,L,M,AE');
+  let invPromise = null;
+  function loadInventory() {
+    if (invPromise) return invPromise;
+    invPromise = (async () => {
+      try {
+        const r = await fetch(INV_URL + '&_cb=' + Date.now());
+        if (!r.ok) { console.warn('[dearcloud][closeout] inventory HTTP', r.status); return []; }
+        return parseCsv(await r.text());
+      } catch (e) { console.warn('[dearcloud][closeout] inventory', e.message); return []; }
+    })();
+    return invPromise;
+  }
+  const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  let coRows = [], coSort = { key: 'onHand', dir: -1 }, coFilter = 'all';
+
+  async function buildCloseout() {
+    const [D, inv] = await Promise.all([loadData(), loadInventory()]);
+    // master list: SKU → ASIN, ASIN → name / price
+    const skuToAsin = {}, asinInfo = {};
+    D.names.forEach(r => {
+      const asin = (r.asin || '').trim().toUpperCase(), sku = (r.sku || '').trim().toUpperCase();
+      if ((r.brand || '').toLowerCase().trim() !== 'dearcloud' || !asin) return;
+      if (sku) skuToAsin[sku] = asin;
+      asinInfo[asin] = { name: r['product short name'] || '', price: num(r.price), status: r.status || '' };
+    });
+    // inventory snapshots
+    inv.forEach(r => { r._d = normDate(r.date); r._asin = (r.asin || '').trim().toUpperCase(); });
+    const dates = [...new Set(inv.map(r => r._d).filter(Boolean))].sort();
+    const latest = dates[dates.length - 1];
+    const today = new Date();
+    const back30 = iso(addDays(today, -30));
+    const past = dates.filter(d => d <= back30).pop() || dates[0];
+    const snap = (day) => { const m = {}; inv.filter(r => r._d === day && r._asin).forEach(r => {
+      const o = m[r._asin] || (m[r._asin] = { onHand: 0, unf: 0, inbound: 0, name: '', status: '', sku: '' });
+      o.onHand += num(r.qty_on_hand); o.unf += num(r.unfulfillable_quantity);
+      o.inbound += num(r.inbound_shipped_quantity) + num(r.inbound_receiving_quantity);
+      o.name = o.name || r.name; o.status = r.status; o.sku = r.sku; }); return m; };
+    const now = snap(latest), then = snap(past);
+
+    // unit sales by ASIN for each window
+    const t0 = iso(today);
+    const win = { last30: [iso(addDays(today, -29)), t0], prior30: [iso(addDays(today, -59)), iso(addDays(today, -30))] };
+    for (let w = 0; w < 8; w++) win['w' + w] = [iso(addDays(today, -7 * (w + 1) + 1)), iso(addDays(today, -7 * w))];
+    const sales = {}; // asin -> {last30, prior30, w0..w7}
+    const add = (asin, d, q) => {
+      const s = sales[asin] || (sales[asin] = {});
+      for (const k in win) if (d >= win[k][0] && d <= win[k][1]) s[k] = (s[k] || 0) + q;
+    };
+    const minD = win.w7[0] < win.prior30[0] ? win.w7[0] : win.prior30[0];
+    for (const r of D.amazon) {
+      if (!r._d || r._d < minD || !validOrder(r)) continue;
+      const asins = (r.asin || '').split(',').map(a => a.trim().toUpperCase()).filter(Boolean);
+      const q = num(r.quantity_ordered);
+      asins.forEach(a => add(a, r._d, q / asins.length));
+    }
+    for (const r of D.wmtCache) {
+      if (!r._d || r._d < minD || !validOrder(r)) continue;
+      const a = skuToAsin[(r.sku || '').trim().toUpperCase()];
+      if (a) add(a, r._d, num(r.quantity_ordered));
+    }
+
+    coRows = Object.keys(now).map(asin => {
+      const n = now[asin], s = sales[asin] || {}, info = asinInfo[asin] || {};
+      const last30 = s.last30 || 0, prior30 = s.prior30 || 0;
+      const pace = last30 / 30;
+      const days = n.onHand > 0 ? (pace > 0 ? n.onHand / pace : Infinity) : 0;
+      let trend;
+      if (last30 === 0 && prior30 === 0) trend = { label: 'No sales', cls: 'flat', rank: 0 };
+      else if (prior30 === 0) trend = { label: 'Picking up', cls: 'up', rank: 3, pct: null };
+      else {
+        const p = (last30 - prior30) / prior30;
+        trend = p > 0.15 ? { label: 'Increasing', cls: 'up', rank: 3, pct: p }
+              : p < -0.15 ? { label: 'Decreasing', cls: 'dn', rank: 1, pct: p }
+              : { label: 'Steady', cls: 'flat', rank: 2, pct: p };
+      }
+      return {
+        asin, sku: n.sku, name: info.name || n.name || asin, price: info.price || 0,
+        onHand: n.onHand, unf: n.unf, inbound: n.inbound, then: then[asin] ? then[asin].onHand : null,
+        value: n.onHand * (info.price || 0), last30, prior30, pace, days, trend,
+        weeks: [7, 6, 5, 4, 3, 2, 1, 0].map(w => s['w' + w] || 0),
+        selloutDate: isFinite(days) && days > 0 && days <= 730 ? addDays(today, Math.ceil(days)) : null,
+        beyond: isFinite(days) && days > 730,
+      };
+    }).filter(r => r.onHand > 0 || r.unf > 0 || r.inbound > 0);
+    coRows._meta = { latest, past, soldOut: Object.keys(now).filter(a => now[a].onHand <= 0 && now[a].unf <= 0).length };
+    return coRows;
+  }
+
+  function bucketOf(r) {
+    if (r.onHand <= 0) return 'none';
+    if (!isFinite(r.days)) return 'stalled';
+    if (r.days <= 90) return 'fast';
+    if (r.days <= 180) return 'mid';
+    if (r.days <= 365) return 'slow';
+    return 'veryslow';
+  }
+  const BUCKETS = [
+    ['fast', '≤ 90 days', '#1db88a'], ['mid', '91–180 days', '#c9a227'], ['slow', '181–365 days', '#e08a3c'],
+    ['veryslow', '> 1 year', '#d64545'], ['stalled', 'No sales in 30 days', '#7a1f1f'],
+  ];
+  function spark(weeks) {
+    const max = Math.max(1, ...weeks), w = 84, h = 22, step = w / (weeks.length - 1);
+    const pts = weeks.map((v, i) => `${(i * step).toFixed(1)},${(h - 2 - (v / max) * (h - 4)).toFixed(1)}`).join(' ');
+    return `<svg width="${w}" height="${h}" style="display:block"><polyline points="${pts}" fill="none" stroke="#001f60" stroke-width="1.6"/></svg>`;
+  }
+  function daysLabel(r) {
+    if (r.onHand <= 0) return '—';
+    if (!isFinite(r.days)) return '<span style="color:#7a1f1f;font-weight:600">Stalled</span>';
+    if (r.days > 730) return '> 2 yrs';
+    return Math.round(r.days).toLocaleString() + ' days';
+  }
+
+  function renderCloseout() {
+    const rows = coRows, meta = rows._meta || {};
+    const live = rows.filter(r => r.onHand > 0);
+    const units = live.reduce((s, r) => s + r.onHand, 0);
+    const value = live.reduce((s, r) => s + r.value, 0);
+    const pace = live.reduce((s, r) => s + r.pace, 0);
+    const counts = {}; live.forEach(r => { const b = bucketOf(r); counts[b] = (counts[b] || 0) + 1; });
+    const unitsBy = {}; live.forEach(r => { const b = bucketOf(r); unitsBy[b] = (unitsBy[b] || 0) + r.onHand; });
+    const fastUnits = (unitsBy.fast || 0);
+    const set = (id, v, note) => { const c = document.getElementById(id); if (!c) return; c.querySelector('.kpi-value').textContent = v; c.querySelector('.kpi-mom').textContent = note || ''; };
+    set('dc-co-units', int(units), `across ${live.length} products`);
+    set('dc-co-value', money(value), 'at list price (Master SKU List)');
+    set('dc-co-pace', int(pace * 30) + ' / mo', `${(pace).toFixed(1)} units/day, last 30 days`);
+    set('dc-co-clear', pace > 0 ? (units / pace / 30).toFixed(1) + ' months' : '—', 'whole inventory at today’s overall pace');
+    set('dc-co-fast', int(counts.fast || 0), `${int(fastUnits)} units clear within 90 days`);
+    set('dc-co-stalled', int(counts.stalled || 0), `${int(unitsBy.stalled || 0)} units with no sales in 30 days`);
+    document.getElementById('dc-co-asof').textContent =
+      `Inventory as of ${meta.latest || '—'} · pace = units sold in the last 30 days vs the 30 days before (Amazon + Walmart, pending included, cancelled/Vine excluded)` +
+      (meta.soldOut ? ` · ${meta.soldOut} listed products already sold out (hidden)` : '');
+
+    // distribution bar
+    const totalSkus = live.length || 1;
+    document.getElementById('dc-co-dist').innerHTML =
+      `<div style="display:flex;height:22px;border-radius:6px;overflow:hidden;margin-bottom:8px">` +
+      BUCKETS.map(([k, , c]) => counts[k] ? `<div title="${counts[k]} products" style="width:${counts[k] / totalSkus * 100}%;background:${c}"></div>` : '').join('') + `</div>` +
+      `<div style="display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px">` +
+      BUCKETS.map(([k, l, c]) => `<button class="dc-co-chip${coFilter === k ? ' on' : ''}" onclick="window.__dcCoFilter('${k}')"><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${c};margin-right:5px"></span>${l}: <b>${counts[k] || 0}</b> <span style="color:var(--muted)">(${int(unitsBy[k] || 0)} units)</span></button>`).join('') +
+      `<button class="dc-co-chip${coFilter === 'all' ? ' on' : ''}" onclick="window.__dcCoFilter('all')">Show all</button></div>`;
+
+    // table
+    let list = coFilter === 'all' ? rows.slice() : rows.filter(r => bucketOf(r) === coFilter);
+    const k = coSort.key, dir = coSort.dir;
+    const val = r => k === 'selloutDate' ? (r.selloutDate ? r.selloutDate.getTime() : (r.beyond ? 9e15 : (isFinite(r.days) ? 0 : 1e16))) : k === 'trend' ? (r.trend.pct == null ? (r.trend.rank * 10) : r.trend.pct) : k === 'name' ? r.name.toLowerCase() : k === 'days' ? (isFinite(r.days) ? r.days : 1e9) : r[k];
+    list.sort((a, b) => { const x = val(a), y = val(b); return (x > y ? 1 : x < y ? -1 : 0) * dir; });
+    const arrow = key => coSort.key === key ? (coSort.dir > 0 ? ' ▲' : ' ▼') : '';
+    const th = (key, label, extra) => `<th style="cursor:pointer;white-space:nowrap;${extra || ''}" onclick="window.__dcCoSort('${key}')">${label}${arrow(key)}</th>`;
+    document.getElementById('dc-co-thead').innerHTML = `<tr>${th('name', 'Product')}${th('onHand', 'On Hand')}${th('then', '30d Ago')}${th('value', 'Value')}${th('last30', 'Sold (30d)')}${th('prior30', 'Prior 30d')}${th('trend', 'Pace Trend')}<th>8-Week Units</th>${th('days', 'Est. Sell-Through')}${th('selloutDate', 'Est. Sell-Out')}</tr>`;
+    document.getElementById('dc-co-tbody').innerHTML = list.length ? list.map(r => {
+      const b = bucketOf(r), col = (BUCKETS.find(x => x[0] === b) || [, , '#9aa1b1'])[2];
+      const tr = r.trend, tcol = tr.cls === 'up' ? '#1db88a' : tr.cls === 'dn' ? 'var(--danger)' : 'var(--muted)';
+      const tIcon = tr.cls === 'up' ? '▲' : tr.cls === 'dn' ? '▼' : '●';
+      const delta = r.then == null ? '' : ` <span style="color:var(--muted);font-size:11px">(${r.onHand - r.then >= 0 ? '+' : ''}${int(r.onHand - r.then)})</span>`;
+      return `<tr>
+        <td style="min-width:240px"><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${col};margin-right:6px"></span>${esc(r.name)}<div style="color:var(--muted);font-size:11px;margin-left:14px">${esc(r.sku)} · ${esc(r.asin)}${r.unf ? ` · ${int(r.unf)} unfulfillable` : ''}${r.inbound ? ` · ${int(r.inbound)} inbound` : ''}</div></td>
+        <td><b>${int(r.onHand)}</b></td><td>${r.then == null ? '—' : int(r.then)}${delta}</td>
+        <td>${r.price ? money(r.value) : '—'}</td>
+        <td>${int(r.last30)}</td><td>${int(r.prior30)}</td>
+        <td style="white-space:nowrap;color:${tcol};font-weight:600">${tIcon} ${tr.label}${tr.pct != null && tr.cls !== 'flat' ? ` ${Math.abs(Math.round(tr.pct * 100))}%` : ''}</td>
+        <td>${spark(r.weeks)}</td>
+        <td style="white-space:nowrap">${daysLabel(r)}</td>
+        <td style="white-space:nowrap">${r.selloutDate ? r.selloutDate.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : r.beyond ? '<span style="color:var(--muted)">After ' + addDays(new Date(), 730).getFullYear() + '</span>' : '—'}</td></tr>`;
+    }).join('') : '<tr><td colspan="10" style="text-align:center;padding:16px;color:var(--muted)">No products in this group.</td></tr>';
+  }
+  window.__dcCoSort = function (key) {
+    coSort = coSort.key === key ? { key, dir: -coSort.dir } : { key, dir: key === 'name' ? 1 : -1 };
+    renderCloseout();
+  };
+  window.__dcCoFilter = function (k) { coFilter = coFilter === k ? 'all' : k; renderCloseout(); };
+
+  let coLoaded = false;
+  window.__dearcloudShowTab = async function (tab) {
+    document.querySelectorAll('#dc-tabs .dc-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    document.getElementById('dc-tab-overview').style.display = tab === 'overview' ? '' : 'none';
+    document.getElementById('dc-tab-closeout').style.display = tab === 'closeout' ? '' : 'none';
+    window._dearcloudActiveTab = tab;
+    if (tab === 'closeout' && !coLoaded) {
+      coLoaded = true;
+      try { await buildCloseout(); renderCloseout(); }
+      catch (e) { coLoaded = false; console.error('[dearcloud][closeout]', e); document.getElementById('dc-co-tbody').innerHTML = '<tr><td colspan="10" style="text-align:center;padding:16px;color:var(--danger)">Couldn’t load inventory — try again.</td></tr>'; }
+    } else if (tab === 'closeout') renderCloseout();
+  };
+
   // ── Month-by-month history (independent of the period toggle) ──
   function renderHistory(D) {
     if (D._historyDone && document.getElementById('dc-history-tbody').dataset.done) return;
@@ -7025,6 +7229,7 @@ const DEARCLOUD_SUMMARY_HTML = `
         <a href="https://docs.google.com/spreadsheets/d/1QhKeOxKR0mEfSiM2pdYxrEBWsQdRSxbL8Q86MP6lpFE/edit?gid=1983424766#gid=1983424766" target="_blank" rel="noopener"><span class="sheet-link-icon">💰</span>Walmart Revenue</a>
         <a href="https://docs.google.com/spreadsheets/d/1XxYmX0NT-4bqKh4N96zNAPIAzctXDQaK6Yzp6hVWjJc/edit?gid=65465058#gid=65465058" target="_blank" rel="noopener"><span class="sheet-link-icon">↩️</span>Walmart Returns</a>
         <a href="https://docs.google.com/spreadsheets/d/1NNRTRQxQl2r4XivAvH700CC39p49GD2xfZlyRNqahGA/edit?gid=164358627#gid=164358627" target="_blank" rel="noopener"><span class="sheet-link-icon">🏷️</span>Master SKU List</a>
+        <a href="https://docs.google.com/spreadsheets/d/1cdqKzqaUFr8MFDWkskpGJ5NQSv9QjVv64ab8P_PPr6s/edit?gid=1270965027#gid=1270965027" target="_blank" rel="noopener"><span class="sheet-link-icon">📦</span>Inventory (Products Cache)</a>
       </div>
     </div>
     <div class="brand-hero">
@@ -7039,6 +7244,18 @@ const DEARCLOUD_SUMMARY_HTML = `
       </div>
     </div>
 
+    <style>
+      #dc-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);margin:0 0 16px;}
+      #dc-tabs .dc-tab{border:none;background:none;padding:10px 16px;font:600 13px var(--font);color:var(--slate);cursor:pointer;border-bottom:3px solid transparent;margin-bottom:-1px;}
+      #dc-tabs .dc-tab.active{color:var(--navy);border-bottom-color:var(--navy);}
+      .dc-co-chip{border:1px solid var(--border);background:#fff;border-radius:999px;padding:4px 10px;font:12px var(--font);color:var(--slate);cursor:pointer;}
+      .dc-co-chip.on{border-color:var(--navy);box-shadow:0 0 0 1px var(--navy) inset;}
+    </style>
+    <div id="dc-tabs">
+      <button class="dc-tab active" data-tab="overview" onclick="window.__dearcloudShowTab('overview')">Overview</button>
+      <button class="dc-tab" data-tab="closeout" onclick="window.__dearcloudShowTab('closeout')">Inventory Close-Out</button>
+    </div>
+    <div id="dc-tab-overview">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
       <div id="dc-period-note" style="font-size:12px;color:var(--muted);"></div>
       <div style="display:flex;align-items:center;gap:10px;">
@@ -7093,6 +7310,32 @@ const DEARCLOUD_SUMMARY_HTML = `
         <thead><tr><th>#</th><th>Product</th><th>Units</th><th>Comparison Period</th><th>Change</th></tr></thead>
         <tbody id="dc-products-tbody"><tr><td colspan="5" style="text-align:center;padding:20px;color:var(--muted);">Loading…</td></tr></tbody>
       </table>
+    </div>
+    </div>
+    <div id="dc-tab-closeout" style="display:none;">
+      <div class="kpi-row">
+        <div class="kpi-card" id="dc-co-units"><div class="kpi-label">Units Left On Hand</div><div class="kpi-value">—</div><div class="kpi-mom flat">Loading inventory…</div></div>
+        <div class="kpi-card" id="dc-co-value"><div class="kpi-label">Inventory Value</div><div class="kpi-value">—</div><div class="kpi-mom flat"></div></div>
+        <div class="kpi-card" id="dc-co-pace"><div class="kpi-label">Current Sell-Through Pace</div><div class="kpi-value">—</div><div class="kpi-mom flat"></div></div>
+        <div class="kpi-card" id="dc-co-clear"><div class="kpi-label">Est. Time to Clear All</div><div class="kpi-value">—</div><div class="kpi-mom flat"></div></div>
+        <div class="kpi-card" id="dc-co-fast"><div class="kpi-label">Products Clearing ≤ 90 Days</div><div class="kpi-value">—</div><div class="kpi-mom flat"></div></div>
+        <div class="kpi-card" id="dc-co-stalled"><div class="kpi-label">Stalled Products</div><div class="kpi-value">—</div><div class="kpi-mom flat"></div></div>
+      </div>
+      <div class="card" style="margin-bottom:20px;">
+        <div class="card-title">Estimated Sell-Through Timeline <span style="font-weight:400;color:var(--muted);">(products by time to clear at their current pace — click a group to filter)</span></div>
+        <div id="dc-co-dist"><div style="color:var(--muted);font-size:12px;padding:8px 0;">Loading…</div></div>
+      </div>
+      <div class="card" style="margin-bottom:20px;">
+        <div class="card-title">Products With Inventory <span style="font-weight:400;color:var(--muted);">(click a column to sort)</span></div>
+        <div style="overflow-x:auto;">
+          <table class="data-table" style="width:100%;">
+            <thead id="dc-co-thead"></thead>
+            <tbody id="dc-co-tbody"><tr><td colspan="10" style="text-align:center;padding:20px;color:var(--muted);">Loading inventory and sales pace…</td></tr></tbody>
+          </table>
+        </div>
+        <div id="dc-co-asof" style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.5;"></div>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.5;">Est. sell-through = units on hand ÷ average daily units sold over the last 30 days. Pace trend compares the last 30 days with the 30 days before (▲ more than 15% faster, ▼ more than 15% slower). "30d Ago" is the on-hand count from the inventory snapshot 30 days earlier; its change can include returned units added back to stock.</div>
+      </div>
     </div>
 `;
 const HILLSIDE_SUMMARY_HTML = `
