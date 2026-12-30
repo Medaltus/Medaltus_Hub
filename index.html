@@ -6213,13 +6213,20 @@ async function fetchLiveGoal(cfg, monthStr){
     if (!res.ok) return null;
     const rows = parseCsvRows(await res.text());
     const target = monthStr;
-    const row = rows.find(r => (r[0] || '').trim() === target);
-    if (!row) return null;
-    return {
-      total:   cfg.goalCols.total   != null ? parseGoalAmt(row[cfg.goalCols.total])   : null,
-      organic: cfg.goalCols.organic != null ? parseGoalAmt(row[cfg.goalCols.organic]) : null,
-      ads:     cfg.goalCols.ads     != null ? parseGoalAmt(row[cfg.goalCols.ads])     : null,
-    };
+    // The month label is normally in column A, but a column can get
+    // inserted in front of it (Skinuva's tab gained one in Dec 2026,
+    // moving the month to B and every goal column one to the right). Find
+    // the month in the first few columns and shift the goal columns by
+    // the same amount, so an inserted column doesn't break the lookup.
+    let row = null, shift = 0;
+    for (const r of rows) {
+      const i = r.slice(0, 4).findIndex(v => (v || '').trim() === target);
+      if (i !== -1) { row = r; shift = i; break; }
+    }
+    if (!row) { console.warn(`[GoalTracker][debug] goal tab ${cfg.goalGid}: no "${target}" row found`); return null; }
+    if (shift) console.log(`[GoalTracker][debug] goal tab ${cfg.goalGid}: month found in column ${shift + 1}, goal columns shifted by ${shift}`);
+    const at = c => c != null ? parseGoalAmt(row[c + shift]) : null;
+    return { total: at(cfg.goalCols.total), organic: at(cfg.goalCols.organic), ads: at(cfg.goalCols.ads) };
   } catch (e) {
     return null;
   }
@@ -6791,7 +6798,7 @@ function renderCard(elId, cfg){
   if (loadState[period][elId] !== 'ready') { el.innerHTML = loadingCardHtml(cfg); return; }
   __gtNoGoalText = goalFailed[period][elId] ? 'Goal<br>unavailable' : 'No goal<br>set';
   const target = currentTarget();
-  const goal = goalCache[period][elId] || cfg.goal;
+  const goal = goalCache[period][elId] || { total: null, organic: null, ads: null };
   const actual = actualCache[period][elId] || { total: null, organic: null, ads: null };
   const cancelRate = cancelRateCache[elId];
   const applyCancelAdj = period === 'mtd' && !cfg.website;
@@ -6866,7 +6873,7 @@ async function loadPeriod(period){
       if (g) goalCache[period][elId] = g;
       else {
         // Don't silently show "No goal set" when the goal just didn't load.
-        goalFailed[period][elId] = !(cfg.goal && (cfg.goal.total || cfg.goal.organic || cfg.goal.ads));
+        goalFailed[period][elId] = true; // don't fall back to the built-in snapshot: it's a past month's goals
         console.warn(`[GoalTracker][debug] ${elId}: goal fetch failed or timed out — ${goalFailed[period][elId] ? 'showing "Goal unavailable"' : 'using the snapshot goal in BRAND_GOAL_CONFIG'}`);
       }
     })();
